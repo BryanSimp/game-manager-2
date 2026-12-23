@@ -1,12 +1,18 @@
 import type { FastifyInstance } from "fastify";
-import { and, asc, eq, isNull, ne } from "drizzle-orm";
+import { and, asc, count, eq, isNull, ne } from "drizzle-orm";
 import { z } from "zod";
 import { db, schema } from "../db/index.js";
 import { requireUser } from "../plugins/auth.js";
 import { getPersonaName, resolveVanityUrl, steamConfigured } from "../services/steam.js";
 import { upsertGameFromIgdb } from "../services/catalog.js";
-import { enqueueSteamImport, enqueueSteamSync } from "../services/queue.js";
-import { steamJobRunning } from "../jobs/steam.js";
+import { enqueueSteamSync } from "../services/queue.js";
+import {
+  clearSteamImport,
+  requestSteamImport,
+  steamImportActive,
+  steamImportProgress,
+  steamSyncRunning,
+} from "../jobs/steam.js";
 import { logEvent } from "../services/analytics.js";
 
 const linkSchema = z.object({ steamId: z.string().min(2).max(100) });
@@ -34,6 +40,20 @@ export function registerSteamRoutes(app: FastifyInstance): void {
       .select()
       .from(schema.steamAccounts)
       .where(eq(schema.steamAccounts.userId, user.id));
+    const [review] = await db
+      .select({ jobId: schema.importJobs.id, count: count(schema.importItems.id) })
+      .from(schema.importJobs)
+      .innerJoin(schema.importItems, eq(schema.importItems.jobId, schema.importJobs.id))
+      .where(
+        and(
+          eq(schema.importJobs.userId, user.id),
+          eq(schema.importJobs.source, "steam"),
+          eq(schema.importJobs.status, "review"),
+        ),
+      )
+      .groupBy(schema.importJobs.id)
+      .orderBy(asc(schema.importJobs.createdAt))
+      .limit(1);
     return {
       configured: await steamConfigured(),
       linked: !!account,
@@ -41,12 +61,15 @@ export function registerSteamRoutes(app: FastifyInstance): void {
       personaName: account?.personaName ?? null,
       lastImportAt: account?.lastImportAt ?? null,
       lastSyncAt: account?.lastSyncAt ?? null,
-      importing: steamJobRunning("import", user.id),
-      syncing: steamJobRunning("sync", user.id),
+      importing: steamImportActive(user.id),
+      syncing: steamSyncRunning(user.id),
+      importProgress: steamImportProgress(user.id),
+      review: review ?? null,
     };
   });
 
-  // Link (or relink) a Steam account: accepts a SteamID64 or a vanity name
+  // Link (or relink) a Steam account and start importing it: accepts a
+  // SteamID64 or a vanity name
   app.put("/api/steam", async (request, reply) => {
     const user = await requireUser(request, reply);
     if (!user) return;
@@ -57,6 +80,13 @@ export function registerSteamRoutes(app: FastifyInstance): void {
     }
     const parsed = linkSchema.safeParse(request.body);
     if (!parsed.success) return reply.status(400).send({ message: "Enter a SteamID or vanity name" });
+
+    // the running import is reading the old account
+    if (steamImportActive(user.id)) {
+      return reply
+        .status(409)
+        .send({ message: "Your Steam library is still importing — try again when it's done" });
+    }
 
     let input = parsed.data.steamId.trim();
     // accept full profile URLs too
@@ -83,6 +113,11 @@ export function registerSteamRoutes(app: FastifyInstance): void {
         set: { steamId, personaName },
       });
     logEvent("steam_link", user.id);
+    // the account is linked either way; a failure to queue shows in the
+    // import status, with a button to try again
+    await requestSteamImport(user.id).catch((err) =>
+      request.log.error({ err }, "could not queue Steam import"),
+    );
     return { ok: true, steamId, personaName };
   });
 
@@ -90,6 +125,7 @@ export function registerSteamRoutes(app: FastifyInstance): void {
     const user = await requireUser(request, reply);
     if (!user) return;
     await db.delete(schema.steamAccounts).where(eq(schema.steamAccounts.userId, user.id));
+    clearSteamImport(user.id);
     return { ok: true };
   });
 
@@ -101,7 +137,7 @@ export function registerSteamRoutes(app: FastifyInstance): void {
       .from(schema.steamAccounts)
       .where(eq(schema.steamAccounts.userId, user.id));
     if (!account) return reply.status(400).send({ message: "Link a Steam account first" });
-    await enqueueSteamImport(user.id);
+    await requestSteamImport(user.id);
     reply.status(202);
     return { queued: true };
   });

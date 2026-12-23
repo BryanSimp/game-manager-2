@@ -16,7 +16,8 @@
     "check:content": "tsx scripts/check-content-filter.ts",
     "check:versions": "tsx scripts/check-version-family.ts",
     "check:steam": "tsx scripts/check-steam-app-ids.ts",
-    "check:mcp": "tsx scripts/check-mcp.ts"
+    "check:mcp": "tsx scripts/check-mcp.ts",
+    "check:steam-import": "tsx scripts/check-steam-import.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.110.0",

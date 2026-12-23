@@ -35,6 +35,9 @@ export interface SteamPlayerAchievement {
   unlocktime: number; // unix seconds, 0 when locked
 }
 
+/** The profile hides its games — the one import failure a user can fix. */
+export class SteamPrivateProfileError extends Error {}
+
 export async function getSteamApiKey(): Promise<string | null> {
   const key = (await getSetting("steam_api_key")) || process.env.STEAM_API_KEY || "";
   return key || null;
@@ -95,7 +98,7 @@ export async function getOwnedGames(steamId: string): Promise<SteamOwnedGame[]> 
   });
   const games = data.response.games ?? [];
   if (games.length === 0 && data.response.game_count === undefined) {
-    throw new Error(
+    throw new SteamPrivateProfileError(
       "Steam returned no games — the profile's Game Details privacy setting must be Public",
     );
   }

@@ -92,7 +92,16 @@ const routes = [
       tab: search.tab === "linked" ? "linked" : undefined,
     }),
   }),
-  createRoute({ getParentRoute: () => rootRoute, path: "/import", component: ImportPage }),
+  createRoute({
+    getParentRoute: () => rootRoute,
+    path: "/import",
+    component: ImportPage,
+    // ?job= opens an import that's waiting for review — the Steam games the
+    // importer wasn't sure about
+    validateSearch: (search: Record<string, unknown>): { job?: string } => ({
+      job: typeof search.job === "string" && search.job ? search.job : undefined,
+    }),
+  }),
   createRoute({ getParentRoute: () => rootRoute, path: "/settings", component: SettingsPage }),
   createRoute({ getParentRoute: () => rootRoute, path: "/admin/analytics", component: AdminAnalyticsPage }),
   createRoute({ getParentRoute: () => rootRoute, path: "/admin/demo", component: AdminDemoPage }),

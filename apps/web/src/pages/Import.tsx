@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { useSearch } from "@tanstack/react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   GAME_STATUSES,
@@ -9,6 +10,7 @@ import {
 } from "@gm/shared";
 import { api } from "../lib/api.js";
 import { Shell } from "../components/Shell.js";
+import { SteamImportNotice } from "../components/SteamImport.js";
 import { ConsoleSelect } from "../components/ConsolePicker.js";
 import { STATUS_META, statusChip } from "../lib/format.js";
 import { usePreferences } from "../lib/prefs.js";
@@ -23,6 +25,9 @@ interface ReviewItem {
   skipped: boolean;
   status: GameStatus;
 }
+
+/** The most games one bulk add accepts. */
+const BULK_MAX = 200;
 
 type Stage = "input" | "processing" | "review" | "done";
 
@@ -45,6 +50,21 @@ export function ImportPage() {
   const [ownPlatformId, setOwnPlatformId] = useState("");
   const [ownFormat, setOwnFormat] = useState<"physical" | "digital">("digital");
 
+  // ?job= is a waiting review someone was sent here to do
+  const { job: linkedJob } = useSearch({ from: "/import" });
+  useEffect(() => {
+    if (!linkedJob) return;
+    setError(null);
+    setJobId(linkedJob);
+    setStage("processing");
+  }, [linkedJob]);
+
+  const platforms = useQuery({
+    queryKey: ["platforms"],
+    queryFn: () => api.getPlatforms(),
+    enabled: !!linkedJob,
+  });
+
   // poll the job while the pipeline runs
   const job = useQuery({
     queryKey: ["import-job", jobId],
@@ -53,10 +73,29 @@ export function ImportPage() {
     refetchInterval: 1500,
   });
 
+  // Steam's leftovers are Steam games, so start them off filed there
+  const isSteamJob = job.data?.source === "steam";
   useEffect(() => {
-    if (stage !== "processing" || !job.data) return;
+    if (!isSteamJob) return;
+    const steam = platforms.data?.find((p) => p.name === "Steam");
+    if (steam) setOwnPlatformId((current) => current || steam.id);
+  }, [isSteamJob, platforms.data]);
+
+  useEffect(() => {
+    if (stage !== "processing") return;
+    if (job.isError) {
+      setError("That import couldn't be opened.");
+      setStage("input");
+      setJobId(null);
+      return;
+    }
+    if (!job.data) return;
     if (job.data.status === "failed") {
       setError(job.data.error ?? "Import failed");
+      setStage("input");
+      setJobId(null);
+    } else if (job.data.status === "done") {
+      // an old link to a review that's already been dealt with
       setStage("input");
       setJobId(null);
     } else if (job.data.status === "review") {
@@ -74,7 +113,7 @@ export function ImportPage() {
       );
       setStage("review");
     }
-  }, [job.data, stage]);
+  }, [job.data, job.isError, stage]);
 
   const [pasted, setPasted] = useState<{ file: File; previewUrl: string } | null>(null);
   const clearPasted = () => {
@@ -138,16 +177,24 @@ export function ImportPage() {
 
   const confirm = useMutation({
     mutationFn: async () => {
-      const res = await api.bulkAdd(
-        items
-          .filter((it) => !it.skipped)
-          .map((it) =>
-            it.selected?.igdbId
-              ? { igdbId: it.selected.igdbId, status: it.status }
-              : { title: it.selected?.title ?? it.cleaned, status: it.status },
-          ),
-        ownPlatformId ? [{ platformId: ownPlatformId, format: ownFormat }] : undefined,
-      );
+      const adding = items
+        .filter((it) => !it.skipped)
+        .map((it) =>
+          it.selected?.igdbId
+            ? { igdbId: it.selected.igdbId, status: it.status }
+            : { title: it.selected?.title ?? it.cleaned, status: it.status },
+        );
+      // a big Steam library can leave more to review than one request takes
+      const res: BulkAddResult = { added: 0, skipped: 0, errors: [] };
+      for (let i = 0; i < adding.length; i += BULK_MAX) {
+        const part = await api.bulkAdd(
+          adding.slice(i, i + BULK_MAX),
+          ownPlatformId ? [{ platformId: ownPlatformId, format: ownFormat }] : undefined,
+        );
+        res.added += part.added;
+        res.skipped += part.skipped;
+        res.errors.push(...part.errors);
+      }
       if (jobId) await api.finishImport(jobId);
       return res;
     },
@@ -155,6 +202,7 @@ export function ImportPage() {
       setResult(res);
       setStage("done");
       queryClient.invalidateQueries({ queryKey: ["library"] });
+      queryClient.invalidateQueries({ queryKey: ["steam"] });
     },
   });
 
@@ -200,6 +248,8 @@ export function ImportPage() {
           {error}
         </p>
       )}
+
+      {stage === "input" && <SteamImportNotice always className="mb-6 max-w-4xl" />}
 
       {stage === "input" && (
         <div className="grid max-w-4xl gap-6 md:grid-cols-2">
@@ -357,10 +407,16 @@ export function ImportPage() {
             </button>
             <button
               onClick={() => confirm.mutate()}
-              disabled={confirm.isPending || active.length === 0}
+              // Steam's leftovers wait here until they're dealt with, so skipping
+              // the lot has to be a way to finish
+              disabled={confirm.isPending || (active.length === 0 && !isSteamJob)}
               className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-semibold hover:bg-indigo-500 disabled:opacity-50"
             >
-              {confirm.isPending ? "Adding…" : `Add ${active.length} games`}
+              {confirm.isPending
+                ? "Adding…"
+                : active.length === 0 && isSteamJob
+                  ? "Skip them all"
+                  : `Add ${active.length} games`}
             </button>
           </div>
 

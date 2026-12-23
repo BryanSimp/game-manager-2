@@ -10,17 +10,64 @@ import {
   getOwnedGames,
   getPlayerAchievements,
   getSchemaAchievements,
+  SteamPrivateProfileError,
 } from "../services/steam.js";
-import { getBoss, STEAM_IMPORT_QUEUE, STEAM_SYNC_QUEUE } from "../services/queue.js";
+import type { SteamImportProgress } from "@gm/shared";
+import {
+  enqueueSteamImport,
+  getBoss,
+  STEAM_IMPORT_QUEUE,
+  STEAM_SYNC_QUEUE,
+} from "../services/queue.js";
 import { logEvent } from "../services/analytics.js";
 
 /** Confidence needed to add a Steam game to the library without review. */
 const AUTO_ADD_THRESHOLD = 0.85;
 
 // workers are in-process, so live job state can be plain memory
-const running = { import: new Set<string>(), sync: new Set<string>() };
-export function steamJobRunning(kind: "import" | "sync", userId: string): boolean {
-  return running[kind].has(userId);
+const syncing = new Set<string>();
+export function steamSyncRunning(userId: string): boolean {
+  return syncing.has(userId);
+}
+
+const IDLE: SteamImportProgress = {
+  phase: "idle",
+  processed: 0,
+  total: 0,
+  added: 0,
+  error: null,
+};
+const imports = new Map<string, SteamImportProgress>();
+
+export function steamImportProgress(userId: string): SteamImportProgress {
+  return imports.get(userId) ?? IDLE;
+}
+
+export function steamImportActive(userId: string): boolean {
+  const { phase } = steamImportProgress(userId);
+  return phase === "queued" || phase === "running";
+}
+
+/** Forget a finished import's outcome — it belonged to an unlinked account. */
+export function clearSteamImport(userId: string): void {
+  if (!steamImportActive(userId)) imports.delete(userId);
+}
+
+/**
+ * Queue an import unless one is already on its way. The state is 'queued'
+ * before the job is even sent: pg-boss polls, so for a couple of seconds
+ * nothing is running yet, and a client asking in that gap would be told
+ * "not importing" and stop watching.
+ */
+export async function requestSteamImport(userId: string): Promise<void> {
+  if (steamImportActive(userId)) return;
+  imports.set(userId, { ...IDLE, phase: "queued" });
+  try {
+    if (!(await enqueueSteamImport(userId))) throw new Error("Steam import was not queued");
+  } catch (err) {
+    imports.set(userId, { ...IDLE, phase: "failed", error: "failed" });
+    throw err;
+  }
 }
 
 /** Strip Steam-listing noise that hurts IGDB matching. */
@@ -76,15 +123,21 @@ async function pickCandidate(
  * stragglers become a normal import job so the review UI is the safety net.
  */
 export async function processSteamImport(userId: string): Promise<void> {
-  running.import.add(userId);
+  const progress: SteamImportProgress = { ...IDLE, phase: "running" };
+  imports.set(userId, progress);
   try {
     const [account] = await db
       .select()
       .from(schema.steamAccounts)
       .where(eq(schema.steamAccounts.userId, userId));
-    if (!account) return;
+    if (!account) {
+      // unlinked while it sat in the queue
+      imports.delete(userId);
+      return;
+    }
 
     const owned = (await getOwnedGames(account.steamId)).filter((g) => !isNoiseApp(g.name));
+    progress.total = owned.length;
 
     // every imported game is a digital Steam copy — file it under the Steam
     // platform rather than the generic PC one, and add Steam to the user's
@@ -124,9 +177,9 @@ export async function processSteamImport(userId: string): Promise<void> {
 
     const leftovers: Array<{ appid: number; name: string }> = [];
     const yearBudget = { left: MAX_YEAR_LOOKUPS };
-    let autoAdded = 0;
 
-    for (const steamGame of owned) {
+    for (const [index, steamGame] of owned.entries()) {
+      progress.processed = index;
       const rule = ruleByApp.get(steamGame.appid);
       // blocked apps never come back, however they were matched last time
       if (rule?.action === "block") continue;
@@ -197,7 +250,7 @@ export async function processSteamImport(userId: string): Promise<void> {
           })
           .returning({ id: schema.userGames.id });
         userGameId = inserted!.id;
-        autoAdded++;
+        progress.added++;
       }
 
       if (steamPlatform) {
@@ -207,6 +260,7 @@ export async function processSteamImport(userId: string): Promise<void> {
           .onConflictDoNothing();
       }
     }
+    progress.processed = owned.length;
 
     if (leftovers.length > 0) {
       const [job] = await db
@@ -227,7 +281,13 @@ export async function processSteamImport(userId: string): Promise<void> {
         .select()
         .from(schema.importItems)
         .where(eq(schema.importItems.jobId, job!.id))) {
-        const result = await matchTitle(item.cleanedTitle);
+        // these appids count as reviewed from here on, so a failed lookup must
+        // still reach the review screen — as a title with nothing suggested
+        const result = await matchTitle(item.cleanedTitle).catch(() => ({
+          candidates: [],
+          confidence: 0,
+          query: item.cleanedTitle,
+        }));
         await db
           .update(schema.importItems)
           .set({
@@ -248,15 +308,22 @@ export async function processSteamImport(userId: string): Promise<void> {
       .update(schema.steamAccounts)
       .set({ lastImportAt: new Date() })
       .where(eq(schema.steamAccounts.userId, userId));
-    if (autoAdded > 0) logEvent("game_added", userId, { count: autoAdded, source: "steam" });
+    progress.phase = "done";
+  } catch (err) {
+    progress.phase = "failed";
+    progress.error = err instanceof SteamPrivateProfileError ? "private" : "failed";
+    throw err; // pg-boss records it
   } finally {
-    running.import.delete(userId);
+    // a failed import keeps what it had added by then
+    if (progress.added > 0) {
+      logEvent("game_added", userId, { count: progress.added, source: "steam" });
+    }
   }
 }
 
 /** Sync achievements + unlock state for library games linked to a Steam appid. */
 export async function processSteamSync(userId: string): Promise<void> {
-  running.sync.add(userId);
+  syncing.add(userId);
   try {
     const [account] = await db
       .select()
@@ -331,7 +398,7 @@ export async function processSteamSync(userId: string): Promise<void> {
       .set({ lastSyncAt: new Date() })
       .where(eq(schema.steamAccounts.userId, userId));
   } finally {
-    running.sync.delete(userId);
+    syncing.delete(userId);
   }
 }
 
