@@ -844,9 +844,28 @@ export interface SteamStatus {
   personaName: string | null;
   lastImportAt: string | null;
   lastSyncAt: string | null;
-  importing: boolean;
+  importing: boolean; // queued or running
   syncing: boolean;
+  importProgress: SteamImportProgress;
+  /** oldest batch of games the importer wasn't sure about, still to be reviewed */
+  review: { jobId: string; count: number } | null;
 }
+
+/**
+ * How the latest import is going. Kept in the API's memory, so a restart
+ * puts it back to 'idle' — `SteamStatus.lastImportAt` is the lasting record.
+ */
+export interface SteamImportProgress {
+  phase: "idle" | "queued" | "running" | "done" | "failed";
+  /** Steam games looked at so far, out of `total` */
+  processed: number;
+  total: number;
+  /** games that are new to the library */
+  added: number;
+  /** 'private': the profile's Game details aren't public */
+  error: "private" | "failed" | null;
+}
+
 /**
  * A per-user override for one Steam app. Title matching can't separate two
  * games with the same name, so these are the manual last word on an import.

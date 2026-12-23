@@ -827,6 +827,7 @@ export class ApiClient {
     return this.request<SteamStatus>("/api/steam");
   }
 
+  /** Links the account and starts importing its library. */
   linkSteam(steamId: string): Promise<{ ok: true; steamId: string; personaName: string | null }> {
     return this.request("/api/steam", { method: "PUT", body: JSON.stringify({ steamId }) });
   }

@@ -9,6 +9,7 @@ import {
 } from "@gm/shared";
 import { api } from "../lib/api.js";
 import { Shell } from "../components/Shell.js";
+import { SteamImportNotice, SteamLinkForm, useSteam } from "../components/SteamImport.js";
 import { GameCard } from "../components/GameCard.js";
 import { ConsoleSelect } from "../components/ConsolePicker.js";
 import { Dropdown, DropdownCheckItem } from "../components/Dropdown.js";
@@ -123,6 +124,7 @@ export function LibraryPage() {
   const columns = columnDraft ?? prefs?.libraryColumns ?? 5;
 
   const library = useQuery({ queryKey: ["library"], queryFn: () => api.getLibrary() });
+  const steam = useSteam().data;
 
   const saveColumns = useMutation({
     mutationFn: (libraryColumns: number) => api.savePreferences({ libraryColumns }),
@@ -591,11 +593,23 @@ export function LibraryPage() {
 
       {library.isLoading && <p className="text-zinc-500">Loading library…</p>}
 
-      {library.data?.length === 0 && (
-        <div className="rounded-2xl border border-dashed border-zinc-700 p-12 text-center">
+      <SteamImportNotice always={library.data?.length === 0} className="mb-6" />
+
+      {library.data?.length === 0 && !steam?.importing && (
+        <div className="rounded-2xl border border-dashed border-zinc-700 p-6 text-center sm:p-12">
           <p className="mb-2 text-lg font-semibold">Your library is empty</p>
+          {steam?.configured && !steam.linked && (
+            <div className="mx-auto mb-8 max-w-lg">
+              <p className="mb-4 text-sm text-zinc-400">
+                Play on Steam? Link your account and your whole library is added for you.
+              </p>
+              <SteamLinkForm />
+            </div>
+          )}
           <p className="mb-6 text-sm text-zinc-400">
-            Add your first game by searching, or paste your whole list at once.
+            {steam?.configured && !steam.linked
+              ? "Or add games by searching, or paste your whole list at once."
+              : "Add your first game by searching, or paste your whole list at once."}
           </p>
           <div className="flex justify-center gap-3">
             <Link

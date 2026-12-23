@@ -1,35 +1,16 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../lib/api.js";
+import { SteamImportNotice, SteamLinkForm, useSteam } from "./SteamImport.js";
 
 /** Link a Steam account, import the library, sync achievements/playtime. */
 export function SteamCard() {
   const queryClient = useQueryClient();
-  const [steamInput, setSteamInput] = useState("");
   const [message, setMessage] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
 
-  const status = useQuery({
-    queryKey: ["steam"],
-    queryFn: () => api.getSteamStatus(),
-    refetchInterval: (query) =>
-      query.state.data?.importing || query.state.data?.syncing ? 3000 : false,
-  });
+  const status = useSteam();
 
   const refresh = () => queryClient.invalidateQueries({ queryKey: ["steam"] });
-
-  const link = useMutation({
-    mutationFn: () => api.linkSteam(steamInput.trim()),
-    onSuccess: (res) => {
-      setMessage({
-        kind: "ok",
-        text: `Linked${res.personaName ? ` as ${res.personaName}` : ""} (${res.steamId})`,
-      });
-      setSteamInput("");
-      refresh();
-    },
-    onError: (err) =>
-      setMessage({ kind: "err", text: err instanceof Error ? err.message : "Link failed" }),
-  });
 
   const unlink = useMutation({
     mutationFn: () => api.unlinkSteam(),
@@ -42,10 +23,7 @@ export function SteamCard() {
   const startImport = useMutation({
     mutationFn: () => api.startSteamImport(),
     onSuccess: () => {
-      setMessage({
-        kind: "ok",
-        text: "Import started — exact matches land in your library; anything uncertain appears on the Import page for review.",
-      });
+      setMessage(null);
       refresh();
     },
     onError: (err) =>
@@ -84,27 +62,9 @@ export function SteamCard() {
             achievements. Your profile's <span className="text-zinc-300">Game details</span> privacy
             setting must be <span className="text-zinc-300">Public</span>.
           </p>
-          <form
-            onSubmit={(ev) => {
-              ev.preventDefault();
-              if (steamInput.trim()) link.mutate();
-            }}
-            className="mt-4 flex gap-2"
-          >
-            <input
-              value={steamInput}
-              onChange={(ev) => setSteamInput(ev.target.value)}
-              placeholder="SteamID64, vanity name, or profile URL"
-              className="flex-1 rounded-lg border border-zinc-700 bg-zinc-800 px-3 py-2 text-sm outline-none focus:border-indigo-500"
-            />
-            <button
-              type="submit"
-              disabled={!steamInput.trim() || link.isPending}
-              className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-semibold hover:bg-indigo-500 disabled:opacity-50"
-            >
-              {link.isPending ? "Linking…" : "Link"}
-            </button>
-          </form>
+          <div className="mt-4">
+            <SteamLinkForm />
+          </div>
         </>
       ) : (
         <>
@@ -135,11 +95,13 @@ export function SteamCard() {
               onClick={() => {
                 if (confirm("Unlink this Steam account?")) unlink.mutate();
               }}
-              className="rounded-lg border border-zinc-800 px-4 py-2 text-sm text-zinc-500 hover:bg-zinc-800 hover:text-zinc-300"
+              disabled={s.importing || unlink.isPending}
+              className="rounded-lg border border-zinc-800 px-4 py-2 text-sm text-zinc-500 hover:bg-zinc-800 hover:text-zinc-300 disabled:opacity-50"
             >
               Unlink
             </button>
           </div>
+          <SteamImportNotice always actions={false} className="mt-4" />
           <SteamRules />
         </>
       )}

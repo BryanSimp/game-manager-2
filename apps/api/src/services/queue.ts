@@ -23,10 +23,10 @@ export async function enqueueOcrImport(jobId: string): Promise<void> {
   await b.send(OCR_IMPORT_QUEUE, { jobId }, { retryLimit: 1, expireInSeconds: 600 });
 }
 
-export async function enqueueSteamImport(userId: string): Promise<void> {
+export async function enqueueSteamImport(userId: string): Promise<string | null> {
   const b = await getBoss();
-  // singletonKey: one import per user at a time
-  await b.send(
+  // singletonKey: one import per user at a time (null when it was refused)
+  return b.send(
     STEAM_IMPORT_QUEUE,
     { userId },
     { retryLimit: 0, expireInSeconds: 1800, singletonKey: `import-${userId}` },
